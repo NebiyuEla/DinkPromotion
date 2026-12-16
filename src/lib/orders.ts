@@ -121,7 +121,7 @@ export async function applySuccessfulChapaPayment(verified: VerifiedChapa) {
 
   const result = await prisma.$transaction(async (tx) => {
     const updated = await tx.payment.updateMany({
-      where: { id: payment.id, status: { not: PaymentStatus.SUCCESS } },
+      where: { id: payment.id, txRef: verified.txRef, status: { not: PaymentStatus.SUCCESS } },
       data: {
         status: PaymentStatus.SUCCESS,
         chapaRef: verified.reference,

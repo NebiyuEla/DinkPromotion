@@ -105,7 +105,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (order.payment?.status === PaymentStatus.FAILED) {
       const retryTxRef = newPaymentRef("ORDER");
       const claimed = await prisma.payment.updateMany({
-        where: { id: order.payment.id, status: PaymentStatus.FAILED },
+        where: { id: order.payment.id, txRef: order.payment.txRef, status: PaymentStatus.FAILED },
         data: {
           txRef: retryTxRef,
           amountMinor: chargeAmountMinor,

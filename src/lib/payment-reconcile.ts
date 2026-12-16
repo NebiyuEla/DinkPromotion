@@ -30,7 +30,7 @@ export async function reconcilePendingPayments(limit = 50) {
         succeeded += 1;
       } else if (TERMINAL_FAILURES.has(status)) {
         const result = await prisma.payment.updateMany({
-          where: { id: payment.id, status: PaymentStatus.PENDING },
+          where: { id: payment.id, txRef: payment.txRef, status: PaymentStatus.PENDING },
           data: { status: PaymentStatus.FAILED, verifiedAt: new Date() },
         });
         if (result.count) {

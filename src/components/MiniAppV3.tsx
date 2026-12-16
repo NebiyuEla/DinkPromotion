@@ -484,6 +484,19 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
   const [selectedService, setSelectedService] = useState<Service | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [paymentFlow, setPaymentFlow] = useState<PaymentFlow | null>(null);
+  const [paymentOutcome, setPaymentOutcome] = useState<{ txRef: string; status: "success" | "failed" } | null>(null);
+  const [paymentDelayed, setPaymentDelayed] = useState(false);
+  const activePaymentRef = useRef<string | null>(null);
+  const statusRequests = useRef(new Map<string, Promise<"success" | "pending" | "failed">>());
+  const activeOutcome = paymentOutcome?.txRef === paymentFlow?.txRef ? paymentOutcome?.status : undefined;
+
+  function beginPayment(flow: PaymentFlow) {
+    activePaymentRef.current = flow.txRef;
+    setPaymentOutcome(null);
+    setPaymentDelayed(false);
+    setPaymentFlow(flow);
+    setView("payment");
+  }
   const [mobile, setMobile] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<DirectMethod>("telebirr");
   const [authState, setAuthState] = useState<"loading" | "ready" | "telegram-required" | "error">("loading");
@@ -817,8 +830,7 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
       setOrders((current) => [pendingOrder, ...current.filter((item) => item.id !== pendingOrder.id)]);
       setUser((current) => current && !current.paymentMobile ? { ...current, paymentMobile: mobile } : current);
       if (data.checkoutUrl) openExternal(data.checkoutUrl);
-      setPaymentFlow({ txRef: data.txRef, method, kind: "order" });
-      setView("payment");
+      beginPayment({ txRef: data.txRef, method, kind: "order" });
     } catch (error) {
       showMessage(translatedError(error, c.unableStartPayment), "error");
       haptic("error");
@@ -849,8 +861,7 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
       });
       setUser((current) => current && !current.paymentMobile ? { ...current, paymentMobile: mobile } : current);
       if (data.checkoutUrl) openExternal(data.checkoutUrl);
-      setPaymentFlow({ txRef: data.txRef, method: paymentMethod, kind: "wallet" });
-      setView("payment");
+      beginPayment({ txRef: data.txRef, method: paymentMethod, kind: "wallet" });
     } catch (error) {
       showMessage(translatedError(error, c.unableStartTopUp), "error");
       haptic("error");
@@ -859,9 +870,58 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
     }
   }
 
+  const readPaymentStatus = useCallback((txRef: string) => {
+    const existing = statusRequests.current.get(txRef);
+    if (existing) return existing;
+    const request = api<{ status: "success" | "pending" | "failed" }>(
+      `/api/payments/status?tx_ref=${encodeURIComponent(txRef)}`,
+      { cache: "no-store", signal: AbortSignal.timeout(25_000) },
+    ).then((data) => data.status).finally(() => statusRequests.current.delete(txRef));
+    statusRequests.current.set(txRef, request);
+    return request;
+  }, []);
+
+  const checkActivePayment = useCallback(async (flow: PaymentFlow) => {
+    const status = await readPaymentStatus(flow.txRef);
+    if (activePaymentRef.current !== flow.txRef) return status;
+    if (status === "success" || status === "failed") {
+      setPaymentOutcome({ txRef: flow.txRef, status });
+      if (flow.kind === "wallet" && topUpRequestRef.current &&
+          flow.txRef.startsWith(`WALLET-${topUpRequestRef.current}`)) topUpRequestRef.current = null;
+      void loadPrivate().catch(() => undefined);
+    }
+    return status;
+  }, [loadPrivate, readPaymentStatus]);
+
+  useEffect(() => {
+    if (view !== "payment" || !paymentFlow || activeOutcome || !online) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const started = Date.now();
+    const delayTimer = window.setTimeout(() => setPaymentDelayed(true), 60_000);
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        if (document.visibilityState === "visible") {
+          const status = await checkActivePayment(paymentFlow);
+          if (status === "success" || status === "failed") return;
+        }
+      } catch {
+        // A timeout or connectivity error is not proof of a failed payment.
+      }
+      if (!stopped) timer = window.setTimeout(poll, Date.now() - started >= 60_000 ? 15_000 : 5_000);
+    };
+    timer = window.setTimeout(poll, 5_000);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      window.clearTimeout(delayTimer);
+    };
+  }, [view, paymentFlow, activeOutcome, online, checkActivePayment]);
+
   async function checkPayment(flow: PaymentFlow) {
-    const data = await api<{ status: "success" | "pending" | "failed" }>(`/api/payments/status?tx_ref=${encodeURIComponent(flow.txRef)}`);
-    if (data.status === "success") {
+    const status = await readPaymentStatus(flow.txRef);
+    if (status === "success") {
       await loadPrivate();
       if (flow.kind === "wallet") {
         topUpRequestRef.current = null;
@@ -879,7 +939,14 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
       }
       haptic("success");
     }
-    return data.status;
+    if (status === "failed") {
+      void loadPrivate().catch(() => undefined);
+      if (selectedOrder) {
+        const latest = await api<{ order: Order }>(`/api/orders/${selectedOrder.id}`).catch(() => null);
+        if (latest) setSelectedOrder(latest.order);
+      }
+    }
+    return status;
   }
 
   async function requestRefill() {
@@ -1045,20 +1112,27 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
             {...commonTop}
             c={c}
             flow={paymentFlow}
+            outcome={activeOutcome}
+            delayed={paymentDelayed}
+            online={online}
             busy={busy}
             onCheck={async () => {
               setBusy(true);
               try {
-                const status = await checkPayment(paymentFlow);
+                const status = await checkActivePayment(paymentFlow);
                 if (status === "pending") showMessage(c.paymentStillPending, "info");
-                if (status === "failed") showMessage(c.paymentNotCompleted, "error");
-              } catch (error) {
-                showMessage(translatedError(error, c.unableCheckPayment), "error");
+              } catch {
+                showMessage(language === "am" ? "ክፍያው ገና አልተረጋገጠም። እንደገና አይክፈሉ።" : "Confirmation unavailable. Do not pay again while this payment is unresolved.", "info");
               } finally {
                 setBusy(false);
               }
             }}
-            back={() => goRoot(paymentFlow.kind === "order" ? "orders" : "wallet")}
+            back={() => {
+              activePaymentRef.current = null;
+              setPaymentFlow(null);
+              void loadPrivate().catch(() => undefined);
+              goRoot(paymentFlow.kind === "order" ? "orders" : "wallet");
+            }}
           />
         )}
 
@@ -1129,8 +1203,7 @@ export function MiniAppV3({ language, theme, onToggleLanguage, onToggleTheme }: 
             transactionDescription={transactionDescription}
             resumePayment={(payment) => {
               if (payment.checkoutUrl) openExternal(payment.checkoutUrl);
-              setPaymentFlow({ txRef: payment.txRef, method: paymentMethod, kind: "wallet" });
-              setView("payment");
+              beginPayment({ txRef: payment.txRef, method: paymentMethod, kind: "wallet" });
             }}
           />
         )}
@@ -1495,13 +1568,29 @@ function CheckoutView({ c, order, balanceMinor, paymentFeePercent, onPay, back, 
   );
 }
 
-function PaymentPendingView({ c, flow, busy, onCheck, back, ...top }: { c: Copy; flow: PaymentFlow; busy: boolean; onCheck: () => void; back: () => void } & TopProps) {
+function PaymentPendingView({ c, flow, outcome, delayed, online, busy, onCheck, back, ...top }: { c: Copy; flow: PaymentFlow; outcome?: "success" | "failed"; delayed: boolean; online: boolean; busy: boolean; onCheck: () => void; back: () => void } & TopProps) {
   const provider = flow.method === "telebirr" ? "Telebirr" : "CBE Birr";
+  const am = top.language === "am";
+  const title = outcome === "success" ? c.paymentComplete : outcome === "failed" ? c.paymentNotCompleted : c.paymentPending;
+  const description = outcome === "success"
+    ? (am ? "ክፍያው ተረጋግጧል።" : "Your payment has been verified.")
+    : outcome === "failed"
+      ? (am ? "ገንዘብ ተቆርጦ ከሆነ እንደገና ከመክፈልዎ በፊት ድጋፍን ያነጋግሩ።" : "Payment failed or was cancelled. If you were charged, contact support with this reference before retrying.")
+      : !online
+        ? (am ? "ኢንተርኔት የለም። እንደገና አይክፈሉ።" : "You are offline. Reconnect to check confirmation. Do not pay again.")
+        : delayed
+          ? (am ? "ክፍያው ገና አልተረጋገጠም። እንደገና አይክፈሉ።" : "Confirmation is taking longer than expected. You can leave this screen and check your order or wallet later. Do not pay again.")
+          : c.approvePhone;
   return (
     <>
       <AppTop {...top} title={c.confirmPayment} subtitle={provider} back={back} />
-      <section className="v3-payment-pending"><div className="v3-pending-mark"><Clock3 size={28} /></div><h1>{top.language === "am" ? `${provider} ይመልከቱ` : `Check ${provider}`}</h1><p>{c.approvePhone}</p><small>{flow.txRef}</small></section>
-      <button type="button" className="v3-secondary v3-full" onClick={onCheck} disabled={busy}>{busy ? <Loader2 size={17} className="spin" /> : <RefreshCw size={17} />} {c.checkStatus}</button>
+      <section className="v3-payment-pending" role="status" aria-live="polite">
+        <div className="v3-pending-mark">{outcome === "success" ? <Check size={28} /> : outcome === "failed" ? <XCircle size={28} /> : <Clock3 size={28} />}</div>
+        <h1>{title}</h1><p>{description}</p><small>{flow.txRef}</small>
+      </section>
+      {outcome
+        ? <button type="button" className="v3-primary v3-full" onClick={back}>{flow.kind === "wallet" ? c.wallet : c.orders}</button>
+        : <button type="button" className="v3-secondary v3-full" onClick={onCheck} disabled={busy || !online}>{busy ? <Loader2 size={17} className="spin" /> : <RefreshCw size={17} />} {c.checkStatus}</button>}
     </>
   );
 }

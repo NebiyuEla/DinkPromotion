@@ -26,7 +26,7 @@ export async function GET(request: NextRequest) {
     const failed = ["failed", "cancelled", "canceled", "failed/cancelled"].includes(verified.status.toLowerCase());
     if (failed) {
       const changed = await prisma.payment.updateMany({
-        where: { id: payment.id, status: PaymentStatus.PENDING },
+        where: { id: payment.id, txRef: payment.txRef, status: PaymentStatus.PENDING },
         data: { status: PaymentStatus.FAILED, verifiedAt: new Date() },
       });
       if (changed.count) {
