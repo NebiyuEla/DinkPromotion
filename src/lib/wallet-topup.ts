@@ -79,7 +79,7 @@ export async function startWalletTopUp(input: {
 
     const retryTxRef = newPaymentRef(txPrefix);
     const claimed = await prisma.payment.updateMany({
-      where: { id: existing.id, status: PaymentStatus.FAILED },
+      where: { id: existing.id, txRef: existing.txRef, status: PaymentStatus.FAILED },
       data: {
         txRef: retryTxRef,
         status: PaymentStatus.PENDING,

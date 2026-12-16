@@ -64,26 +64,31 @@ export async function initiateDirectCharge(input: {
   form.set("first_name", input.firstName);
   if (input.lastName) form.set("last_name", input.lastName);
 
-  const response = await fetch(`${API_BASE}/charges?type=${input.method}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${chapaKey()}` },
-    body: form,
-    cache: "no-store",
-    signal: AbortSignal.timeout(20_000),
-  });
+  const key = chapaKey();
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/charges?type=${input.method}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}` },
+      body: form,
+      cache: "no-store",
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    // The charge may have reached Chapa even if the response was lost.
+    // Return the original reference for reconciliation, never issue a second charge.
+    return { txRef: input.txRef, status: "pending" as const };
+  }
   const payload = (await response.json().catch(() => null)) as { status?: string; message?: string } | null;
   if (!response.ok || payload?.status?.toLowerCase() !== "success") {
     // 5xx/timeout/rate-limit responses are ambiguous: the provider may have
     // accepted the reference even though our response was lost. Keep the local
     // payment pending and verify the same tx_ref rather than creating a duplicate.
     const uncertain = response.status >= 500 || response.status === 408 || response.status === 429;
-    throw new AppError(
-      payload?.message || (uncertain
-        ? "Payment request status is uncertain. Check the payment before trying again."
-        : "Payment request was rejected."),
-      uncertain ? 502 : 409,
-      uncertain ? "CHAPA_DIRECT_CHARGE_UNCERTAIN" : "CHAPA_DIRECT_CHARGE_REJECTED",
-    );
+    if (uncertain || (response.ok && !payload?.status)) {
+      return { txRef: input.txRef, status: "pending" as const };
+    }
+    throw new AppError(payload?.message || "Payment request was rejected.", 409, "CHAPA_DIRECT_CHARGE_REJECTED");
   }
   // A successful initiation is only an authorization request. Fulfillment happens
   // after transaction verification confirms the exact amount and reference.
@@ -180,12 +185,13 @@ export async function verifyChapaTransaction(txRef: string): Promise<VerifiedCha
   if (!response.ok || !data || !data.tx_ref) {
     throw new AppError(payload?.message || "Unable to verify Chapa payment", 502, "CHAPA_VERIFY_FAILED");
   }
+  if (data.tx_ref !== txRef) throw new AppError("Payment reference mismatch", 502, "CHAPA_VERIFY_MISMATCH");
   const amount = Number(data.amount);
   return {
     txRef: data.tx_ref,
     amountMinor: Math.round(amount * 100),
     currency: data.currency || "",
-    status: data.status || "",
+    status: (data.status || "").trim().toLowerCase(),
     mode: data.mode,
     reference: data.reference,
   };

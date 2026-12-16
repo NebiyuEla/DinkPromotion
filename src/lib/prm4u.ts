@@ -44,7 +44,13 @@ export class PRM4UError extends Error {
 async function prmRequest<T>(params: Record<string, string | number>): Promise<T> {
   const key = process.env.PRM4U_API_KEY;
   if (!key) throw new AppError("PRM4U is not configured", 503, "PROVIDER_NOT_CONFIGURED");
-  const endpoint = process.env.PRM4U_API_URL || "https://prm4u.com/api/v2";
+  // PRM4U documents one HTTPS endpoint. Never send the API key to an
+  // arbitrary environment-supplied destination or log its malformed value.
+  const endpoint = "https://prm4u.com/api/v2";
+  const configuredEndpoint = process.env.PRM4U_API_URL?.trim();
+  if (configuredEndpoint && configuredEndpoint !== endpoint) {
+    console.warn("Ignoring invalid PRM4U_API_URL; using the official endpoint.");
+  }
   const body = new URLSearchParams({ key, ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])) });
 
   let response: Response;
@@ -54,10 +60,11 @@ async function prmRequest<T>(params: Record<string, string | number>): Promise<T
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body,
       cache: "no-store",
+      redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
-  } catch (error) {
-    throw new PRM4UError(error instanceof Error ? error.message : "Provider network request failed", false);
+  } catch {
+    throw new PRM4UError("Provider network request failed", false);
   }
 
   const text = await response.text();
