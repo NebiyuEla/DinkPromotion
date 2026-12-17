@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { OrderStatus, PaymentKind, PaymentStatus, WalletTransactionType } from "@prisma/client";
 import { prisma } from "./db";
 import { AppError } from "./http";
-import { addPrmOrder, getPrmStatuses, normalizeProviderStatus, PRM4UError } from "./prm4u";
+import { addPrmOrder, getPrmStatuses, hasProviderListingConflict, normalizeProviderStatus, PRM4UError } from "./prm4u";
 import { notifyOrderStatusChanged, notifyPaymentSucceeded, queueTelegramNotification } from "./telegram-notify";
 import type { VerifiedChapa } from "./chapa";
 
@@ -30,9 +30,19 @@ export async function fulfillOrder(orderId: string) {
     include: { service: true },
   });
   if (!order) return;
+  if (!order.service.active || !order.service.compatible ||
+      order.providerServiceIdSnapshot !== order.service.providerServiceId ||
+      hasProviderListingConflict(order.service)) {
+    await prisma.order.update({
+      where: { id: order.id },
+      data: { status: OrderStatus.PROVIDER_REVIEW },
+    });
+    throw new AppError("Paid order requires service review before fulfillment", 409, "SERVICE_CHANGED");
+  }
 
+  let providerOrderId: string | undefined;
   try {
-    const providerOrderId = await addPrmOrder({
+    providerOrderId = await addPrmOrder({
       service: order.providerServiceIdSnapshot,
       link: order.link,
       quantity: order.quantity,
@@ -46,10 +56,15 @@ export async function fulfillOrder(orderId: string) {
       },
     });
   } catch (error) {
-    const review = error instanceof PRM4UError && !error.definitive;
-    await prisma.order.update({
-      where: { id: order.id },
-      data: { status: review ? OrderStatus.PROVIDER_REVIEW : OrderStatus.PROVIDER_ERROR },
+    // Unknown errors (including persistence errors after a provider response)
+    // are not evidence that the provider rejected the order.
+    const definitiveRejection = !providerOrderId && error instanceof PRM4UError && error.definitive;
+    await prisma.order.updateMany({
+      where: { id: order.id, status: OrderStatus.QUEUED, providerOrderId: null },
+      data: {
+        status: definitiveRejection ? OrderStatus.PROVIDER_ERROR : OrderStatus.PROVIDER_REVIEW,
+        ...(providerOrderId ? { providerOrderId } : {}),
+      },
     });
     throw error;
   }

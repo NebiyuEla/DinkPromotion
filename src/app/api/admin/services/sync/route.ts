@@ -1,3 +1,4 @@
+import { providerAdminError } from "@/lib/prm4u";
 import { NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/auth";
 import { jsonError } from "@/lib/http";
@@ -9,6 +10,6 @@ export async function POST() {
     const result = await syncPrmServices(admin.id);
     return NextResponse.json(result);
   } catch (error) {
-    return jsonError(error);
+    return jsonError(providerAdminError(error));
   }
 }

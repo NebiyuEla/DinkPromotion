@@ -1,3 +1,4 @@
+import { providerAdminError } from "@/lib/prm4u";
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser, isTelegramAdmin } from "@/lib/auth";
 import { AppError, jsonError } from "@/lib/http";
@@ -20,7 +21,7 @@ export async function POST(request: NextRequest) {
     const result = await syncOpenProviderOrders();
     return NextResponse.json(result);
   } catch (error) {
-    return jsonError(error);
+    return jsonError(providerAdminError(error));
   }
 }
 
