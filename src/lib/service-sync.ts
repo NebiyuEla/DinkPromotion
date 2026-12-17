@@ -1,5 +1,5 @@
 import { prisma } from "./db";
-import { curatePrmCatalog, detectCategory, detectPlatform, getPrmServices, isSupportedPrmType } from "./prm4u";
+import { curatePrmCatalog, detectCategory, detectPlatform, getPrmServices, hasProviderListingConflict, isSupportedPrmType } from "./prm4u";
 import { providerRateToEtbMinor } from "./pricing";
 
 export type ServiceSyncResult = {
@@ -173,7 +173,12 @@ async function runSync(actorId?: string | null): Promise<ServiceSyncResult> {
   // Keep the full PRM4U catalog in admin, but publish only a concise customer
   // selection: at most three differentiated options per platform/service type.
   // Explicit cheap/bot/fake services remain eligible and are labeled honestly.
-  const curated = curatePrmCatalog(services);
+  const namesById = new Map(services.map((item) => [Number(item.service), item.name] as const));
+  const curated = curatePrmCatalog(services).filter((item) => {
+    const providerName = namesById.get(item.providerServiceId);
+    return typeof providerName === "string" &&
+      !hasProviderListingConflict({ providerName, platform: item.platform, category: item.category });
+  });
   const selectedIds = curated.map((item) => item.providerServiceId);
 
   const selectedRows = selectedIds.length

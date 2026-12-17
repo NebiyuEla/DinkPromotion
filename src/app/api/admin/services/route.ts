@@ -3,6 +3,7 @@ import { requireAdmin } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { AppError, jsonError } from "@/lib/http";
 import { updateServiceSchema } from "@/lib/validators";
+import { hasProviderListingConflict } from "@/lib/prm4u";
 import { z } from "zod";
 
 const patchSchema = z.object({ id: z.string().min(1), patch: updateServiceSchema });
@@ -42,6 +43,9 @@ export async function PATCH(request: NextRequest) {
     if (!current) throw new AppError("Service not found", 404, "SERVICE_NOT_FOUND");
     if (patch.active === true && !current.compatible) {
       throw new AppError("This PRM4U service type is not supported by the current order form", 409, "SERVICE_TYPE_UNSUPPORTED");
+    }
+    if ((patch.active ?? current.active) && hasProviderListingConflict({ ...current, ...patch })) {
+      throw new AppError("The provider listing conflicts with the customer-facing service. Keep this listing unpublished.", 409, "SERVICE_LABEL_CONFLICT");
     }
     const resultingPrice = patch.pricePerThousandMinor ?? current.pricePerThousandMinor;
     if (patch.active === true && resultingPrice <= 0) {
