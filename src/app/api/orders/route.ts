@@ -8,6 +8,7 @@ import { calculateOrderAmountMinor } from "@/lib/pricing";
 import { createOrderSchema } from "@/lib/validators";
 import { newPublicOrderId, syncOpenProviderOrders } from "@/lib/orders";
 import { serializeOrder } from "@/lib/serializers";
+import { hasProviderListingConflict } from "@/lib/prm4u";
 
 const ABANDONED_DRAFT_AGE_MS = 30 * 60 * 1000;
 
@@ -56,7 +57,7 @@ export async function POST(request: NextRequest) {
     if (!process.env.PRM4U_API_KEY) throw new AppError("Ordering is temporarily unavailable", 503, "PROVIDER_NOT_CONFIGURED");
     const input = createOrderSchema.parse(await request.json());
     const service = await prisma.service.findUnique({ where: { id: input.serviceId } });
-    if (!service || !service.active || !service.compatible) {
+    if (!service || !service.active || !service.compatible || hasProviderListingConflict(service)) {
       throw new AppError("Service is not available", 404, "SERVICE_NOT_AVAILABLE");
     }
     if (input.quantity < service.minQuantity || input.quantity > service.maxQuantity) {

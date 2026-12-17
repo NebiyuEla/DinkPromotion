@@ -7,6 +7,7 @@ import { AppError, jsonError } from "@/lib/http";
 import { newPaymentRef, payOrderFromWallet } from "@/lib/orders";
 import { serializeOrder } from "@/lib/serializers";
 import { payOrderSchema } from "@/lib/validators";
+import { assertProviderReadyForPayment, hasProviderListingConflict } from "@/lib/prm4u";
 
 async function rememberPaymentMobile(userId: string, mobile: string) {
   try {
@@ -76,6 +77,10 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       if (order.payment?.status === PaymentStatus.PENDING) {
         throw new AppError("A payment request is already pending. Check its status first.", 409, "PAYMENT_PENDING");
       }
+      if (hasProviderListingConflict(order.service) || order.providerServiceIdSnapshot !== order.service.providerServiceId) {
+        throw new AppError("This service requires review. No payment has been started.", 409, "SERVICE_CHANGED");
+      }
+      await assertProviderReadyForPayment();
       await payOrderFromWallet(order.id, user.id);
       const updated = await prisma.order.findUniqueOrThrow({
         where: { id: order.id },
@@ -101,6 +106,10 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     assertChapaConfigured();
     const chargeAmountMinor = order.amountMinor;
     assertDirectChargeAmount(method, chargeAmountMinor);
+    if (hasProviderListingConflict(order.service) || order.providerServiceIdSnapshot !== order.service.providerServiceId) {
+      throw new AppError("This service requires review. No payment has been started.", 409, "SERVICE_CHANGED");
+    }
+    await assertProviderReadyForPayment();
 
     if (order.payment?.status === PaymentStatus.FAILED) {
       const retryTxRef = newPaymentRef("ORDER");

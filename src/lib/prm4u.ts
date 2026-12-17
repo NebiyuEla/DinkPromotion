@@ -34,10 +34,12 @@ export type CuratedPrmService = {
 
 export class PRM4UError extends Error {
   definitive: boolean;
+  httpStatus?: number;
 
-  constructor(message: string, definitive: boolean) {
+  constructor(message: string, definitive: boolean, httpStatus?: number) {
     super(message);
     this.definitive = definitive;
+    this.httpStatus = httpStatus;
   }
 }
 
@@ -68,7 +70,7 @@ async function prmRequest<T>(params: Record<string, string | number>): Promise<T
   }
 
   const text = await response.text();
-  if (!response.ok) throw new PRM4UError(`Provider returned HTTP ${response.status}`, false);
+  if (!response.ok) throw new PRM4UError(`Provider returned HTTP ${response.status}`, false, response.status);
 
   let data: unknown;
   try {
@@ -89,14 +91,20 @@ export async function getPrmServices() {
 }
 
 export async function addPrmOrder(input: { service: number; link: string; quantity: number }) {
-  const response = await prmRequest<{ order?: number | string; error?: string }>({
+  const response = await prmRequest<{ order?: number | string; error?: string } | null>({
     action: "add",
     service: input.service,
     link: input.link,
     quantity: input.quantity,
   });
-  if (!response.order) throw new PRM4UError(response.error || "Provider did not return an order ID", true);
-  return String(response.order);
+  const orderId = response?.order;
+  if ((typeof orderId !== "string" && typeof orderId !== "number") ||
+      !/^\d+$/.test(String(orderId)) || Number(orderId) <= 0) {
+    // A malformed success response might follow an accepted request.
+    // Never treat the absence of an ID as proof that resubmission is safe.
+    throw new PRM4UError("Provider did not return a valid order ID", false);
+  }
+  return String(orderId);
 }
 
 export async function getPrmStatuses(orderIds: string[]) {
@@ -135,7 +143,34 @@ export async function cancelPrmOrder(orderId: string) {
 }
 
 export async function getPrmBalance() {
-  return prmRequest<{ balance: string; currency: string }>({ action: "balance" });
+  const result = await prmRequest<{ balance: string | number; currency: string }>({ action: "balance" });
+  if (!result || (typeof result.balance !== "string" && typeof result.balance !== "number") ||
+      !String(result.balance).trim() || !Number.isFinite(Number(result.balance)) ||
+      Number(result.balance) < 0 || typeof result.currency !== "string" || !result.currency.trim()) {
+    throw new PRM4UError("Provider returned an invalid balance", false);
+  }
+  return { balance: String(result.balance), currency: result.currency };
+}
+
+// Never expose an arbitrary upstream error body to customers or administrators.
+export function providerAdminError(error: unknown): unknown {
+  if (!(error instanceof PRM4UError)) return error;
+  if (error.httpStatus === 401 || error.httpStatus === 403 ||
+      /invalid\s+api\s+key|unauthori[sz]ed|authentication/i.test(error.message)) {
+    return new AppError("Provider authentication was rejected. Check the provider connection before taking payments.", 503, "PROVIDER_AUTH_REJECTED");
+  }
+  return new AppError("Provider connection is unavailable. Please try again later.", 503, "PROVIDER_UNAVAILABLE");
+}
+
+// Check the live provider connection before initiating a NEW charge.
+// Pending or successful payments continue through their existing verification flow.
+export async function assertProviderReadyForPayment() {
+  try {
+    const result = await getPrmBalance();
+    if (Number(result.balance) <= 0) throw new Error("Provider balance unavailable");
+  } catch {
+    throw new AppError("Ordering is temporarily unavailable. No payment has been started.", 503, "PROVIDER_UNAVAILABLE");
+  }
 }
 
 export function normalizeProviderStatus(status?: string) {
@@ -180,6 +215,22 @@ export function detectCategory(name: string, providerCategory = "") {
   if (value.includes("share")) return "Shares";
   if (value.includes("retweet") || value.includes("repost")) return "Retweets";
   return "Other";
+}
+
+// A broad provider category can describe multiple actions. Only the actual
+// title before its descriptive suffix can substantiate the displayed action.
+// Hide conflicts instead of substituting another provider product.
+export function hasProviderListingConflict(service: {
+  providerName: string;
+  platform: string;
+  category: string;
+}) {
+  const title = service.providerName.split(/\s+-\s+|\s*\[/, 1)[0].trim();
+  const actualPlatform = detectPlatform(title, "");
+  const actualCategory = detectCategory(title, "");
+  if (/\bdislikes?\b/i.test(title) || /\+/.test(title)) return true;
+  return actualPlatform !== service.platform || actualCategory !== service.category ||
+    actualPlatform === "Other" || actualCategory === "Other";
 }
 
 export function isSupportedPrmType(type: string) {

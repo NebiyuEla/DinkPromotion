@@ -1,7 +1,7 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { discountedServicePrice, getDiscountMap } from "@/lib/discounts";
-import { detectCategory, detectPlatform } from "@/lib/prm4u";
+import { detectCategory, detectPlatform, hasProviderListingConflict } from "@/lib/prm4u";
 import { serializeService } from "@/lib/serializers";
 import { isPrmCatalogStale, syncPrmServices } from "@/lib/service-sync";
 
@@ -62,6 +62,7 @@ export async function GET(request: NextRequest) {
   const visibleServices = services.filter(
     (service) => service.minQuantity <= customerMinimumLimit(detectCategory(service.providerName, service.providerCategory))
       && !hasProviderPlatformConflict(service)
+      && !hasProviderListingConflict(service)
       && !/\b(?:page\s*)?reviews?\b/i.test(`${service.providerName} ${service.providerCategory}`),
   );
 

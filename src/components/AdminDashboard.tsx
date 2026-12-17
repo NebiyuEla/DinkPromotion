@@ -82,7 +82,7 @@ export function AdminDashboard() {
         setProviderBalance(provider.balance);
         setProviderCurrency(provider.currency);
       } catch {
-        setProviderBalance("Not configured");
+        setProviderBalance("Unavailable");
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to load admin dashboard");
@@ -190,7 +190,7 @@ export function AdminDashboard() {
           <Metric icon={<UsersRound size={19} />} label="Customers" value={overview?.customers.toLocaleString() || "—"} />
           <Metric icon={<PackageSearch size={19} />} label="Orders" value={overview?.orders.toLocaleString() || "—"} />
           <Metric icon={<ShieldCheck size={19} />} label="Published services" value={overview ? `${overview.activeServices} / ${overview.services}` : "—"} />
-          <Metric icon={<CircleDollarSign size={19} />} label="PRM4U balance" value={`${providerBalance} ${providerBalance === "Not configured" ? "" : providerCurrency}`} />
+          <Metric icon={<CircleDollarSign size={19} />} label="PRM4U balance" value={`${providerBalance} ${providerBalance === "Unavailable" ? "" : providerCurrency}`} />
         </div>
 
         <section className="admin-panel">
