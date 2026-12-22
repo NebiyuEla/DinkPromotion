@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { partialRefundMinor } from "./partial-refund";
 import { OrderStatus, PaymentKind, PaymentStatus, WalletTransactionType } from "@prisma/client";
 import { prisma } from "./db";
 import { AppError } from "./http";
@@ -70,49 +71,53 @@ export async function fulfillOrder(orderId: string) {
   }
 }
 
-export async function refundOrderToWalletOnce(orderId: string, reason: string) {
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: { payment: true },
-  });
-  if (!order) throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
-
-  // Refund exactly what the customer actually paid into Dink Promotion.
-  // Direct Telebirr/CBE Birr orders include the processing fee in payment.amountMinor,
-  // while wallet-paid orders have no successful direct payment and should return
-  // the order subtotal that was debited from the wallet.
-  const successfulDirectPayment = order.payment?.status === PaymentStatus.SUCCESS && order.payment.kind === PaymentKind.ORDER
-    ? order.payment
-    : null;
-  const targetRefundMinor = successfulDirectPayment?.amountMinor ?? order.amountMinor;
-  const baseReference = `order-refund:${order.id}`;
-  const adjustmentReference = `order-refund-adjustment:${order.id}`;
-
+export async function refundOrderToWalletOnce(orderId: string, reason: string, partial = false) {
   await prisma.$transaction(async (tx) => {
-    const [baseRefund, adjustmentRefund] = await Promise.all([
-      tx.walletTransaction.findUnique({ where: { reference: baseReference } }),
-      tx.walletTransaction.findUnique({ where: { reference: adjustmentReference } }),
-    ]);
+    // Serialize refunds for this order, including concurrent status syncs and cancellations.
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+    const order = await tx.order.findUnique({ where: { id: orderId }, include: { payment: true } });
+    if (!order) throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    if (partial && order.status !== OrderStatus.PARTIAL) return;
 
-    const alreadyRefundedMinor = Math.max(0, baseRefund?.amountMinor ?? 0) + Math.max(0, adjustmentRefund?.amountMinor ?? 0);
-    const remainingRefundMinor = targetRefundMinor - alreadyRefundedMinor;
-    if (remainingRefundMinor <= 0) return;
+    const directPayment = order.payment?.status === PaymentStatus.SUCCESS && order.payment.kind === PaymentKind.ORDER
+      ? order.payment : null;
+    if (partial && !directPayment) {
+      const debit = await tx.walletTransaction.findUnique({ where: { reference: `order-debit:${order.id}` } });
+      if (!debit || debit.userId !== order.userId || debit.amountMinor !== -order.amountMinor) return;
+    }
+    const paidMinor = directPayment?.amountMinor ?? order.amountMinor;
+    const target = partial ? partialRefundMinor(paidMinor, order.quantity, order.remains) : paidMinor;
+    if (target === null || target <= 0) return;
 
-    const reference = baseRefund ? adjustmentReference : baseReference;
+    const baseReference = `order-refund:${order.id}`;
+    const adjustmentReference = `order-refund-adjustment:${order.id}`;
+    const partialPrefix = `order-partial-refund:${order.id}:`;
+    const refunds = await tx.walletTransaction.findMany({
+      where: { userId: order.userId, type: WalletTransactionType.ORDER_REFUND, OR: [
+        { reference: baseReference }, { reference: adjustmentReference },
+        { reference: { startsWith: partialPrefix } },
+      ] },
+    });
+    const creditedMinor = refunds.reduce((sum, refund) => sum + Math.max(0, refund.amountMinor), 0);
+    const amount = target - creditedMinor;
+    if (amount <= 0) return;
+
+    const reference = partial ? `${partialPrefix}${target}`
+      : refunds.some((refund) => refund.reference === baseReference) ? adjustmentReference : baseReference;
     const wallet = await tx.walletAccount.upsert({
       where: { userId: order.userId },
-      create: { userId: order.userId, balanceMinor: remainingRefundMinor },
-      update: { balanceMinor: { increment: remainingRefundMinor } },
+      create: { userId: order.userId, balanceMinor: amount },
+      update: { balanceMinor: { increment: amount } },
     });
     await tx.walletTransaction.create({
       data: {
         userId: order.userId,
-        paymentId: successfulDirectPayment?.id,
+        paymentId: refunds.length === 0 ? directPayment?.id : undefined,
         type: WalletTransactionType.ORDER_REFUND,
-        amountMinor: remainingRefundMinor,
+        amountMinor: amount,
         balanceAfter: wallet.balanceMinor,
         reference,
-        description: baseRefund ? `${reason} (processing fee adjustment)` : reason,
+        description: reason,
       },
     });
   });
@@ -273,7 +278,16 @@ export async function syncOpenProviderOrders(userId?: string) {
       await prisma.order.update({ where: { id: order.id }, data });
     }
 
-    if (mapped === OrderStatus.CANCELED && transitionApplied) {
+    // Retry even when the status is unchanged if a previous credit failed.
+    if (mapped === OrderStatus.PARTIAL && typeof status.remains === "string" && /^\d+$/.test(status.remains.trim())) {
+      try {
+        await refundOrderToWalletOnce(order.id, `Refund for undelivered ${order.publicId}`, true);
+      } catch (error) {
+        console.error("Could not apply partial order refund", error);
+      }
+    }
+
+    if (mapped === OrderStatus.CANCELED) {
       try {
         await refundOrderToWalletOnce(order.id, `Refund for cancelled ${order.publicId}`);
       } catch (error) {
