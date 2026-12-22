@@ -21,6 +21,7 @@ jobs:
       - run: npx prisma generate
       - run: node --check bot/index.js
       - run: node --check bot/worker.js
+      - run: node --test tests/partial-refund.test.cjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
